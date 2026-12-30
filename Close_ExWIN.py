@@ -37,8 +37,8 @@ DEFAULT_CONFIG = {
     "enable_screenshot": True,
     "action_delay": 15,
     "rules": [
-        {"title": "Microsoft Excel",        "match": "exact",    "keyword": "正在等候", "action": "enter",         "buttons": "確定",       "enabled": True,  "screenshot": False},
-        {"title": "Microsoft Excel",        "match": "exact",    "keyword": "",         "action": "enter",         "buttons": "不儲存,取消", "enabled": True,  "screenshot": False},
+        {"title": "Microsoft Excel",        "match": "exact",    "keyword": "OLE 動作", "action": "enter",         "buttons": "確定",       "enabled": True,  "screenshot": False},
+        {"title": "Microsoft Excel",        "match": "exact",    "keyword": "",         "action": "enter",         "buttons": "不儲存,取消,確定", "enabled": True,  "screenshot": False},
         {"title": "檔案使用中",              "match": "exact",    "keyword": "",         "action": "tab_tab_enter", "buttons": "",           "enabled": True,  "screenshot": False},
         {"title": "Microsoft Visual Basic", "match": "exact",    "keyword": "",         "action": "click_end",     "buttons": "",           "enabled": True,  "screenshot": True},
         {"title": "Excel",                  "match": "exact",    "keyword": "",         "action": "close",         "buttons": "",           "enabled": True,  "screenshot": False},
@@ -200,6 +200,11 @@ GWL_ID       = -12
 DM_GETDEFID  = 0x0400
 DC_HASDEFID  = 0x5344
 GW_OWNER     = 4
+GW_ENABLEDPOPUP = 6
+
+# Windows whose WM_CLOSE was rejected by Excel; never closed again
+CLOSE_REFUSED_TEXT = "無法結束 Microsoft Excel"
+_close_refused: set[int] = set()
 
 # UI Automation 按鈕優先序：先試「不儲存」，讀不到再試「取消」
 _UIA_PRIORITY = ["不儲存", "取消"]
@@ -242,6 +247,10 @@ def _uia_click_button(hwnd: int, priority: list[str]) -> tuple[bool, list[str]]:
             log(f"  → NUIDialog 訊息：{'｜'.join(text_parts)}")
         # 依規則 keyword 比對內文，取得對應的 buttons 優先序
         full_text = " ".join(text_parts)
+        if CLOSE_REFUSED_TEXT in full_text:
+            owner = user32.GetParent(hwnd)
+            if owner:
+                _close_refused.add(owner)
         nui_title = get_title(hwnd)
         matched = find_rule(nui_title, full_text)
         buttons_str = matched.get("buttons", "") if matched else ""
@@ -476,6 +485,20 @@ def capture_window(hwnd: int, title: str) -> None:
     except Exception as e:
         log(f"截圖失敗：{e}")
 
+def _handle_close_popup(hwnd: int) -> None:
+    """送出 WM_CLOSE 後最多等 5 秒，若跳出對話框（如「無法結束」）立即處理。"""
+    for _ in range(10):
+        time.sleep(0.5)
+        if not user32.IsWindowVisible(hwnd):
+            return
+        popup = user32.GetWindow(hwnd, GW_ENABLEDPOPUP)
+        if popup and popup != hwnd:
+            time.sleep(0.5)  # let the dialog finish rendering before UIA reads it
+            _handle_dependents(hwnd)
+            if hwnd in _close_refused:
+                log(f"  → Excel 拒絕結束，不再關閉此視窗  hwnd={hwnd:#010x}")
+            return
+
 def do_action(hwnd, title, action, screenshot: bool = False):
     parent_hwnd = user32.GetParent(hwnd)
     parent_title = get_title(parent_hwnd) if parent_hwnd else ""
@@ -498,8 +521,12 @@ def do_action(hwnd, title, action, screenshot: bool = False):
     log(f"處理：{title!r}  動作：{action}  hwnd={hwnd:#010x}")
     try:
         if action == "close":
-            if _handle_dependents(hwnd):
+            deps_closed = _handle_dependents(hwnd)
+            if hwnd in _close_refused:
+                log(f"  → Excel 拒絕結束，不再關閉此視窗  hwnd={hwnd:#010x}")
+            elif deps_closed:
                 user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+                _handle_close_popup(hwnd)
             else:
                 log(f"  → 子視窗未全部關閉，暫緩關閉父視窗  hwnd={hwnd:#010x}")
         elif action == "enter":
@@ -568,6 +595,12 @@ _scan_cooldown_lock = threading.Lock()
 
 def _scan_check(hwnd):
     """回傳 True 表示可以處理（並記錄時間）；False 表示冷卻中，跳過"""
+    # Drop destroyed windows first: Windows may reuse their hwnd
+    for h in list(_close_refused):
+        if not user32.IsWindow(h):
+            _close_refused.discard(h)
+    if hwnd in _close_refused:
+        return False
     now = time.time()
     cooldown = get_action_delay() + 10  # 必須大於 action_delay，否則 delay 期間 cooldown 會提早失效
     with _scan_cooldown_lock:
@@ -584,7 +617,7 @@ def _scan_check(hwnd):
 def _parent_has_close_rule(hwnd: int) -> bool:
     """父/owner 視窗有 close 規則時回傳 True，由 _handle_dependents 統一處理。"""
     p = user32.GetParent(hwnd)
-    if not p:
+    if not p or p in _close_refused:  # refused parent is skipped, so handle its dialogs directly
         return False
     r = find_rule(get_title(p))
     return r is not None and r.get("action") == "close"
