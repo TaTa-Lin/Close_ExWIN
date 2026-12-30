@@ -123,6 +123,13 @@ def get_action_delay():
     with _action_delay_lock:
         return _action_delay
 
+# A blank Excel window may be a report still being written (seen up to ~9 min)
+CLOSE_ACTION_DELAY = 15 * 60
+
+def get_rule_delay(action: str) -> int:
+    delay = get_action_delay()
+    return max(delay, CLOSE_ACTION_DELAY) if action == "close" else delay
+
 # ── Win32 常數與型別 ────────────────────────────────────────
 user32   = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -506,15 +513,20 @@ def do_action(hwnd, title, action, screenshot: bool = False):
     user32.GetClassNameW(hwnd, cls_buf, 64)
     parent_info = f"  父視窗：{parent_title!r}(hwnd={parent_hwnd:#010x})" if parent_hwnd else ""
     log(f"偵測到：{title!r}{parent_info}  cls={cls_buf.value}  hwnd={hwnd:#010x}")
-    delay = get_action_delay()
-    if delay > 0:
-        time.sleep(delay)
+    deadline = time.monotonic() + get_rule_delay(action)
+    while (remaining := deadline - time.monotonic()) > 0:
+        time.sleep(min(remaining, 5))
         cur_title = get_title(hwnd)
-        if not user32.IsWindowVisible(hwnd):
-            log(f"不動作（視窗已消失）：{title!r}  hwnd={hwnd:#010x}")
-            return
-        if cur_title != title:
-            log(f"不動作（標題已變）：{title!r} → {cur_title!r}  hwnd={hwnd:#010x}")
+        gone = not user32.IsWindowVisible(hwnd)
+        if gone or cur_title != title:
+            if gone:
+                log(f"不動作（視窗已消失）：{title!r}  hwnd={hwnd:#010x}")
+            else:
+                log(f"不動作（標題已變）：{title!r} → {cur_title!r}  hwnd={hwnd:#010x}")
+            if action == "close":
+                # Restart the full wait if this window turns blank again
+                with _scan_cooldown_lock:
+                    _scan_cooldown.pop(hwnd, None)
             return
     if screenshot:
         capture_window(hwnd, title)
@@ -560,7 +572,7 @@ def _on_win_event(hHook, event, hwnd, idObject, idChild, dwThread, dwTime):
         if not title:
             return
         rule = find_rule(title)
-        if rule and not _parent_has_close_rule(hwnd) and _scan_check(hwnd):
+        if rule and _scan_check(hwnd, rule["action"]):
             threading.Thread(
                 target=do_action,
                 args=(hwnd, title, rule["action"], rule.get("screenshot", False)),
@@ -593,7 +605,7 @@ _ChildEnumProc   = ctypes.WINFUNCTYPE(ctypes.wintypes.BOOL, ctypes.wintypes.HWND
 _scan_cooldown      = {}   # hwnd -> last_handled_time
 _scan_cooldown_lock = threading.Lock()
 
-def _scan_check(hwnd):
+def _scan_check(hwnd: int, action: str) -> bool:
     """回傳 True 表示可以處理（並記錄時間）；False 表示冷卻中，跳過"""
     # Drop destroyed windows first: Windows may reuse their hwnd
     for h in list(_close_refused):
@@ -602,7 +614,7 @@ def _scan_check(hwnd):
     if hwnd in _close_refused:
         return False
     now = time.time()
-    cooldown = get_action_delay() + 10  # 必須大於 action_delay，否則 delay 期間 cooldown 會提早失效
+    cooldown = get_rule_delay(action) + 10  # 必須大於 action_delay，否則 delay 期間 cooldown 會提早失效
     with _scan_cooldown_lock:
         if now - _scan_cooldown.get(hwnd, 0) < cooldown:
             return False
@@ -614,21 +626,13 @@ def _scan_check(hwnd):
             del _scan_cooldown[h]
         return True
 
-def _parent_has_close_rule(hwnd: int) -> bool:
-    """父/owner 視窗有 close 規則時回傳 True，由 _handle_dependents 統一處理。"""
-    p = user32.GetParent(hwnd)
-    if not p or p in _close_refused:  # refused parent is skipped, so handle its dialogs directly
-        return False
-    r = find_rule(get_title(p))
-    return r is not None and r.get("action") == "close"
-
 def _do_enum_scan():
     def _cb(hwnd, _):
         if user32.IsWindowVisible(hwnd):
             title = get_title(hwnd)
             if title:
                 rule = find_rule(title)
-                if rule and not _parent_has_close_rule(hwnd) and _scan_check(hwnd):
+                if rule and _scan_check(hwnd, rule["action"]):
                     threading.Thread(
                         target=do_action,
                         args=(hwnd, title, rule["action"], rule.get("screenshot", False)),
